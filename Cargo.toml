@@ -1,0 +1,62 @@
+[package]
+name = "mural"
+version = "0.1.1"
+edition = "2021"
+authors = ["ikunops"]
+description = "Rust 动态视频壁纸 — 把本地视频设为 Windows 桌面壁纸"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/ikunops/Mural"
+
+[dependencies]
+# 视频解码渲染：libmpv（mpv 内核，全格式 + d3d11va 硬解）
+libmpv2 = "7"
+
+# Windows API
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_OpenGL",
+    "Win32_UI_Shell",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+# 托盘 UI（需要事件循环）
+winit = "0.30"
+tray-icon = "0.19"
+
+# 设置窗口 GUI（glow = OpenGL 后端，内存占用小；Windows 下不需要 wayland/x11）
+eframe = { version = "0.37", default-features = false, features = [
+    "glow",
+    "default_fonts",
+] }
+
+# 文件选择对话框
+rfd = "0.15"
+
+# 配置持久化
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# 注册表（开机自启）
+winreg = "0.52"
+
+# GL 后端（eframe glow 依赖；mpv render API 共享其上下文）
+glow = "0.17"
+
+# 预览截图解码（PNG/JPEG）
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+# 简化错误处理
+anyhow = "1"
+
+[profile.release]
+opt-level = "z"     # 最小体积
+lto = true
+strip = true
+panic = "abort"
