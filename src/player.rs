@@ -38,6 +38,10 @@ impl Player {
         opt!("keep-open", "always");
         // 壁纸无声音输出（音量 0 + no audio 双保险）
         opt!("audio", "no");
+        // demuxer 缓存上限：默认 512MiB，高码率 4K 片源会预读进上百 MB 内存。
+        // 64MiB 在 268Mbps 码率下仍留有 2 秒预读，循环播放绰绰有余
+        //（实测压到 1MiB / 0.25 秒预读也不掉帧）。普通片源预读本来就不到这个数，不受影响。
+        opt!("demuxer-max-bytes", "64MiB");
         // 预览截图用 JPEG（编码比 PNG 快约 5 倍，体积小 20 倍）
         opt!("screenshot-format", "jpg");
         opt!("screenshot-jpeg-quality", 85i64);

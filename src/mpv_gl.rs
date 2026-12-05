@@ -1,8 +1,7 @@
 //! 预览：静态首帧截图方案
 //!
-//! 不再跑第二个 mpv 实例（省 200MB+ 内存）：壁纸 mpv 播放后，
-//! 用 `screenshot-to-file` 导出一帧到缓存文件，设置面板加载显示。
-//! 用户换视频/换选区时重新截图。
+//! 设置面板不跑第二个常驻播放器：换视频/轮播时，用一个短命的无窗口 mpv
+//! 解出首帧、缩放后写到缓存文件，面板直接加载这张图显示。
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -64,38 +63,39 @@ pub fn delete_snapshot() {
 
 // ===================== 独立截图器 =====================
 // 用 headless mpv（vo=null）截原帧：几何完全可控，不受壁纸 vo 状态污染。
-static THUMB_MPV: Mutex<Option<Thumb>> = Mutex::new(None);
+//
+// 实例不常驻：每次截图新建、用完即销毁。实测新建只要 ~1ms（DLL 已加载），
+// 而常驻会一直占着 ~11MB 内存和 10 个线程。
 
-struct Thumb {
-    mpv: Mpv,
+/// 用独立 mpv 为指定视频截首帧缩略图（同步，返回时文件已写好）
+pub fn thumb_from_video(video: &str, out_path: &str, target_w: i64) -> Result<(), String> {
+    let mpv = Mpv::new().map_err(|e| format!("thumb mpv: {e}"))?;
+    let _ = mpv.set_property("vo", "null");
+    let _ = mpv.set_property("ao", "null");
+    let _ = mpv.set_property("audio", "no");
+    let _ = mpv.set_property("osd-level", 0i64);
+    let _ = mpv.set_property("screenshot-format", "jpg");
+    let _ = mpv.set_property("screenshot-jpeg-quality", 85i64);
+    let _ = mpv.set_property("hwdec", "auto");
+    let _ = mpv.set_property("cache", "no");
+    let _ = mpv.set_property("demuxer-max-bytes", "16MiB");
+
+    let r = capture_thumb(&mpv, video, out_path, target_w);
+    let _ = mpv.command("stop", &[]);
+    // 销毁要 ~30ms：丢给后台线程，预览图不用等它
+    std::thread::spawn(move || drop(mpv));
+    r
 }
 
-/// 用独立 mpv 为指定视频截首帧缩略图（异步，路径写入后返回）
-///
-/// 冷启动约 200-400ms（解码首帧），但比壁纸 vo 污染问题可靠。
-pub fn thumb_from_video(video: &str, out_path: &str, target_w: i64) -> Result<(), String> {
-    let mut guard = THUMB_MPV.lock().unwrap();
-    if guard.is_none() {
-        let m = Mpv::new().map_err(|e| format!("thumb mpv: {e}"))?;
-        let _ = m.set_property("vo", "null");
-        let _ = m.set_property("ao", "null");
-        let _ = m.set_property("audio", "no");
-        let _ = m.set_property("osd-level", 0i64);
-        let _ = m.set_property("screenshot-format", "jpg");
-        let _ = m.set_property("screenshot-jpeg-quality", 85i64);
-        let _ = m.set_property("hwdec", "auto");
-        let _ = m.set_property("cache", "no");
-        let _ = m.set_property("demuxer-max-bytes", "16MiB");
-        *guard = Some(Thumb { mpv: m });
-    }
-    let t = guard.as_ref().unwrap();
-
-    t.mpv.command("loadfile", &[video, "replace"]).map_err(|e| e.to_string())?;
+/// 解码首帧 → 缩放到 target_w 宽 → 截图写出
+fn capture_thumb(mpv: &Mpv, video: &str, out_path: &str, target_w: i64) -> Result<(), String> {
+    mpv.command("loadfile", &[video, "replace"])
+        .map_err(|e| e.to_string())?;
     // 等首帧解码（time-pos > 0 且 width > 0）
     let mut waited = 0u32;
     loop {
-        let w = t.mpv.get_property::<i64>("width").unwrap_or(0);
-        let pos = t.mpv.get_property::<f64>("time-pos").unwrap_or(0.0);
+        let w = mpv.get_property::<i64>("width").unwrap_or(0);
+        let pos = mpv.get_property::<f64>("time-pos").unwrap_or(0.0);
         if w > 0 && pos > 0.0 {
             break;
         }
@@ -106,14 +106,11 @@ pub fn thumb_from_video(video: &str, out_path: &str, target_w: i64) -> Result<()
         waited += 1;
     }
     // 缩放到目标宽度（用 vf，独立实例无副作用）
-    let vw = t.mpv.get_property::<i64>("width").unwrap_or(0);
+    let vw = mpv.get_property::<i64>("width").unwrap_or(0);
     if vw > target_w {
-        let _ = t.mpv.set_property("vf", format!("scale={target_w}:-2"));
+        let _ = mpv.set_property("vf", format!("scale={target_w}:-2"));
         std::thread::sleep(std::time::Duration::from_millis(40));
     }
-    t.mpv
-        .command("screenshot-to-file", &[out_path, "video"])
-        .map_err(|e| e.to_string())?;
-    let _ = t.mpv.command("stop", &[]);
-    Ok(())
+    mpv.command("screenshot-to-file", &[out_path, "video"])
+        .map_err(|e| e.to_string())
 }

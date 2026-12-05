@@ -85,8 +85,10 @@ fn main() -> Result<()> {
     let cmd_tx_for_app = cmd_tx.clone();
     let native = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Mural 设置")
+            .with_title(settings::SETTINGS_TITLE)
             .with_inner_size([800.0, 560.0])
+            // 再小的话顶栏按钮、标签页会挤在一起被裁掉
+            .with_min_inner_size([680.0, 420.0])
             .with_icon(icon_data_from_rgba()),
         ..Default::default()
     };
@@ -432,6 +434,8 @@ fn save_preview_meta(player: &player::Player, shared: &std::sync::Mutex<settings
         st.video_res = Some((w, h));
         st.snapshot_version += 1;
     }
+    // 新预览图就绪：立即让设置窗口重载，不等 200ms 心跳
+    crate::settings::wake_ui();
 }
 
 /// 主屏尺寸（供设置面板取屏幕宽高比）

@@ -1,6 +1,6 @@
 [package]
 name = "mural"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 authors = ["ikunops"]
 description = "Rust 动态视频壁纸 — 把本地视频设为 Windows 桌面壁纸"

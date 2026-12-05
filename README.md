@@ -5,7 +5,7 @@
 
 ## 下载
 
-[**Mural-v0.1.1-win64.zip**](https://github.com/ikunops/Mural/releases/latest/download/Mural-v0.1.1-win64.zip) — 47 MB，解压即用，无需安装。
+[**Mural-v0.1.2-win64.zip**](https://github.com/ikunops/Mural/releases/latest/download/Mural-v0.1.2-win64.zip) — 47 MB，解压即用，无需安装。
 
 > 需要 Windows 10 1809+ / Windows 11 (x64)
 

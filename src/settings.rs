@@ -27,6 +27,37 @@ pub struct SharedState {
 /// 选区把手尺寸（像素）
 const HANDLE: f32 = 5.0;
 
+/// 窗口内容距客户区四边的留白
+///
+/// eframe 交给 [`eframe::App::ui`] 的根 `Ui` 既没有边距也没有底色，不主动留白的话
+/// 所有内容都会贴着窗口边缘。
+const OUTER_MARGIN: i8 = 16;
+
+/// 预览区与右侧控制面板之间的间距
+const PANEL_GAP: i8 = 16;
+
+/// 右侧控制面板宽度
+const CONTROL_W: f32 = 228.0;
+
+/// 分组框（设置块、播放列表条目）的内容边距
+const GROUP_MARGIN: egui::Margin = egui::Margin {
+    left: 14,
+    right: 14,
+    top: 10,
+    bottom: 12,
+};
+
+/// 分组框：比页面底色略亮一层 + 细描边
+///
+/// （`Frame::group` 默认只有 6px 内边距且没有底色，内容会显得挤在边框上）
+fn group_frame(v: &egui::Visuals) -> egui::Frame {
+    egui::Frame::new()
+        .inner_margin(GROUP_MARGIN)
+        .corner_radius(8)
+        .fill(v.window_fill)
+        .stroke(v.widgets.noninteractive.bg_stroke)
+}
+
 /// 托盘/请求轮询的环境（由 main 注入）
 pub struct PollEnv {
     pub cmd_tx: std::sync::mpsc::Sender<crate::Cmd>,
@@ -51,10 +82,22 @@ pub struct SettingsApp {
     preview_tex: Option<egui::TextureHandle>,
     /// 预览纹理对应的截图版本（版本变了才重新读文件）
     preview_tex_version: u64,
-    /// 截图重试计数
-    retry: std::cell::Cell<usize>,
+    /// 上次请求截图的时刻（没有预览图时每秒重试一次；None = 下一帧立刻重试）
+    retry_at: std::cell::Cell<Option<std::time::Instant>>,
     /// 当前标签页
     tab: Tab,
+}
+
+/// 设置窗口的 egui 上下文（set_poll_env 时登记；其他线程用 [`wake_ui`] 唤醒重绘）
+static UI_CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+
+/// 状态发生了跨线程变化（如预览图就绪）→ 立即唤醒设置窗口重绘。
+///
+/// 只起"加速"作用：即使漏调，[`eframe::App::logic`] 的 200ms 心跳也会兜底轮询到。
+pub fn wake_ui() {
+    if let Some(ctx) = UI_CTX.get() {
+        ctx.request_repaint();
+    }
 }
 
 /// 设置窗口的标签页
@@ -92,7 +135,7 @@ impl SettingsApp {
             env: None,
             preview_tex: None,
             preview_tex_version: 0,
-            retry: std::cell::Cell::new(0),
+            retry_at: std::cell::Cell::new(None),
             tab: Tab::Wallpaper,
         }
     }
@@ -115,6 +158,7 @@ impl SettingsApp {
 
     /// main.rs 注入轮询环境
     pub fn set_poll_env(&mut self, cmd_tx: std::sync::mpsc::Sender<crate::Cmd>, egui_ctx: egui::Context) {
+        let _ = UI_CTX.set(egui_ctx.clone());
         self.env = Some(PollEnv {
             cmd_tx,
             egui_ctx,
@@ -207,10 +251,19 @@ impl SettingsApp {
 }
 
 impl eframe::App for SettingsApp {
-    /// 窗口隐藏时 eframe 不调用 ui()，只有 logic() —— 托盘事件必须在这里轮询
+    /// 每帧开始都会先跑这里。窗口隐藏、最小化或拿不到重绘（比如在另一个虚拟桌面上）时，
+    /// eframe 只跑 logic() 不跑 ui() —— 所以托盘轮询和关闭拦截都必须放在这里
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 拦截关闭请求：隐藏到托盘而不是退出应用。
+        // 必须在 logic() 里否决：若关闭请求恰好落在"只跑 logic()"的帧上而没人发 CancelClose，
+        // eframe 会当成"同意关闭"，直接结束整个程序（壁纸也会跟着没了）。
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            hide_main_window();
+        }
+
         self.poll();
-        // 隐藏状态下也要保持重绘驱动（否则恢复后不刷新）
+        // 200ms 心跳：驱动托盘/暂停/预览等状态轮询，并保证窗口恢复后能重新绘制
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
     }
 
@@ -219,16 +272,9 @@ impl eframe::App for SettingsApp {
         // 首帧：加载中文字体 + 应用视觉样式
         init_fonts(&ctx);
         init_visuals(&ctx);
-        // 每帧主动请求重绘（预览图更新后需要立即显示）
-        ctx.request_repaint();
-        // 注：托盘轮询在 logic() 里（窗口隐藏时也要能收到托盘事件）
-
-        // 拦截窗口关闭：隐藏到托盘而不是退出应用
-        if ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            // Win32 直接隐藏（比 egui Minimized 更彻底，恢复也更可靠）
-            hide_main_window();
-        }
+        // 注：这里刻意不每帧 request_repaint —— 那会让窗口可见时以 60fps 持续重绘
+        // （实测白占单核 ~15%）。现在重绘只由三件事驱动：用户输入事件、
+        // logic() 的 200ms 心跳、wake_ui()（预览图就绪等跨线程变化）。
 
         // 截图版本变化 → 重载纹理；还没有截图 → 每秒重试请求
         {
@@ -236,294 +282,320 @@ impl eframe::App for SettingsApp {
             if ver != self.preview_tex_version && crate::mpv_gl::has_snapshot() {
                 self.refresh_preview(&ctx);
             } else if self.preview_tex.is_none() {
-                let t = self.retry.get() + 1;
-                self.retry.set(t);
-                if t % 60 == 0 {
+                // 按时间重试而不是按帧数（帧率不再是固定值）
+                let due = self
+                    .retry_at
+                    .get()
+                    .map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(1));
+                if due {
+                    self.retry_at.set(Some(std::time::Instant::now()));
                     crate::mpv_gl::request_snapshot();
                 }
             }
         }
 
-        // ===== 顶栏：选择视频 + 重新应用 =====
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("Mural")
-                    .size(20.0)
-                    .strong()
-                    .color(egui::Color32::from_rgb(235, 237, 245)),
-            );
-            ui.add_space(2.0);
-            ui.label(
-                egui::RichText::new("动态壁纸")
-                    .size(13.0)
-                    .color(egui::Color32::from_rgb(110, 114, 135)),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            egui::RichText::new("选择视频").size(13.0),
+        // 窗口已被隐藏时 ui() 仍可能被调到（比如关闭请求在 logic() 里处理完后，同一帧还会跑 ui()）：
+        // 这时没有任何东西可见，跳过排版与绘制，不白算
+        if !settings_window_visible() {
+            return;
+        }
+
+        // eframe 交给 ui() 的根 Ui 既没有边距也没有底色：直接往上摆，内容会贴着窗口边缘，
+        // 背景也是 eframe 的默认清除色。这里用 CentralPanel 铺满整窗：panel_fill 底色 + 统一外边距，
+        // 内部再按「顶栏 / 标签页 / 内容 / 底部状态栏」分区，所有标签页共用同一套骨架。
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(ui.visuals().panel_fill)
+                    .inner_margin(egui::Margin::same(OUTER_MARGIN)),
+            )
+            .show(ui, |ui| {
+                // ===== 顶栏：标题 + 选择视频 / 重新应用 =====
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Mural")
+                            .size(20.0)
+                            .strong()
+                            .color(egui::Color32::from_rgb(235, 237, 245)),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new("动态壁纸")
+                            .size(13.0)
+                            .color(egui::Color32::from_rgb(110, 114, 135)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("选择视频").size(13.0),
+                                )
+                                .fill(egui::Color32::from_rgb(99, 102, 241)),
+                            )
+                            .clicked()
+                        {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter(
+                                    "视频文件",
+                                    &["mp4", "mkv", "webm", "avi", "mov", "flv", "wmv"],
+                                )
+                                .set_title("选择动态壁纸视频")
+                                .pick_file()
+                            {
+                                let p = path.display().to_string();
+                                let mut st = self.shared.lock().unwrap();
+                                st.cfg.video_path = Some(p);
+                                st.load_requested.store(true, Ordering::Relaxed);
+                                st.snapshot_version = 0; // 壁纸线程截图后会 +1
+                                drop(st);
+                                self.preview_tex = None; // 立即清空旧图
+                                self.preview_tex_version = u64::MAX; // 哨兵：任何版本(含0)都触发刷新
+                                self.retry_at.set(None);
+                                self.preview_load("");
+                            }
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("重新应用").size(13.0))
+                                    .fill(egui::Color32::from_rgb(44, 46, 56)),
+                            )
+                            .clicked()
+                        {
+                            self.shared
+                                .lock()
+                                .unwrap()
+                                .load_requested
+                                .store(true, Ordering::Relaxed);
+                        }
+                    });
+                });
+                ui.separator();
+
+                // ===== 标签页导航 =====
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for tab in [Tab::Wallpaper, Tab::Playlist, Tab::Beautify] {
+                        let selected = self.tab == tab;
+                        let (bg, fg) = if selected {
+                            (
+                                egui::Color32::from_rgb(99, 102, 241),
+                                egui::Color32::WHITE,
+                            )
+                        } else {
+                            (
+                                egui::Color32::TRANSPARENT,
+                                egui::Color32::from_rgb(150, 154, 172),
+                            )
+                        };
+                        let btn = egui::Button::new(
+                            egui::RichText::new(tab.label()).size(14.0).color(fg),
                         )
-                        .fill(egui::Color32::from_rgb(99, 102, 241)),
-                    )
-                    .clicked()
-                {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter(
-                            "视频文件",
-                            &["mp4", "mkv", "webm", "avi", "mov", "flv", "wmv"],
-                        )
-                        .set_title("选择动态壁纸视频")
-                        .pick_file()
-                    {
-                        let p = path.display().to_string();
-                        let mut st = self.shared.lock().unwrap();
-                        st.cfg.video_path = Some(p);
-                        st.load_requested.store(true, Ordering::Relaxed);
-                        st.snapshot_version = 0; // 壁纸线程截图后会 +1
-                        drop(st);
-                        self.preview_tex = None; // 立即清空旧图
-                        self.preview_tex_version = u64::MAX; // 哨兵：任何版本(含0)都触发刷新
-                        self.retry.set(0);
-                        self.preview_load("");
+                        .fill(bg)
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .min_size(egui::vec2(92.0, 30.0));
+                        if ui.add(btn).clicked() {
+                            self.tab = tab;
+                        }
                     }
-                }
-                if ui
-                    .add(
-                        egui::Button::new(egui::RichText::new("重新应用").size(13.0))
-                            .fill(egui::Color32::from_rgb(44, 46, 56)),
-                    )
-                    .clicked()
-                {
-                    self.shared
-                        .lock()
-                        .unwrap()
-                        .load_requested
-                        .store(true, Ordering::Relaxed);
-                }
+                });
+                ui.add_space(10.0);
+
+                // ===== 底部状态栏 =====
+                // 先于内容声明：从剩余区域底部划走一条，状态栏因此始终贴在窗口底部；
+                // 内容面板再占剩下的全部高度，任何一页的内容都顶不出窗口、压不到状态栏
+                egui::Panel::bottom("status_bar")
+                    .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 4)))
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("关闭窗口会隐藏到托盘，壁纸继续播放")
+                                    .size(11.5)
+                                    .color(egui::Color32::from_rgb(100, 104, 120)),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new("Mural v0.1.2")
+                                        .size(11.5)
+                                        .color(egui::Color32::from_rgb(85, 89, 105)),
+                                );
+                            });
+                        });
+                    });
+
+                // ===== 当前标签页的内容（占满剩余高度；超出部分裁剪，不会压到状态栏）=====
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| match self.tab {
+                        Tab::Wallpaper => self.page_wallpaper(ui),
+                        Tab::Playlist => self.page_playlist(ui),
+                        Tab::Beautify => self.page_beautify(ui),
+                    });
             });
-        });
-        ui.separator();
-
-        // ===== 标签页导航 =====
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for tab in [Tab::Wallpaper, Tab::Playlist, Tab::Beautify] {
-                let selected = self.tab == tab;
-                let (bg, fg) = if selected {
-                    (
-                        egui::Color32::from_rgb(99, 102, 241),
-                        egui::Color32::WHITE,
-                    )
-                } else {
-                    (
-                        egui::Color32::TRANSPARENT,
-                        egui::Color32::from_rgb(150, 154, 172),
-                    )
-                };
-                let btn = egui::Button::new(
-                    egui::RichText::new(tab.label()).size(14.0).color(fg),
-                )
-                .fill(bg)
-                .corner_radius(egui::CornerRadius::same(6))
-                .min_size(egui::vec2(92.0, 30.0));
-                if ui.add(btn).clicked() {
-                    self.tab = tab;
-                }
-            }
-        });
-        ui.add_space(8.0);
-
-        // ===== 按标签分派（内容区限制高度，给底部状态栏留空间）=====
-        // 状态栏占 ~38px（含间距），内容区严格扣减
-        let content_h = (ui.available_height() - 38.0).max(120.0);
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), content_h),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_max_height(content_h);
-                // 内容超出时裁剪，不挤压底部状态栏
-                ui.set_clip_rect(ui.max_rect());
-                match self.tab {
-                    Tab::Wallpaper => self.page_wallpaper(ui),
-                    Tab::Playlist => self.page_playlist(ui),
-                    Tab::Beautify => self.page_beautify(ui),
-                }
-            },
-        );
-
-        // ===== 底部状态栏 =====
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("关闭窗口会隐藏到托盘，壁纸继续播放")
-                    .size(11.5)
-                    .color(egui::Color32::from_rgb(100, 104, 120)),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new("Mural v0.1.1")
-                        .size(11.5)
-                        .color(egui::Color32::from_rgb(85, 89, 105)),
-                );
-            });
-        });
+        // 以下情况立刻再跑一帧：选区正在拖动（画面逐帧跟随），
+        // 或本次 ui 刚写下要发给壁纸线程的请求（让 logic() 马上发命令，不等心跳）
+        if self.drag.is_some() || self.has_pending_requests() {
+            ctx.request_repaint();
+        }
     }
 }
 
 impl SettingsApp {
+    /// ui 是否刚写下需要下发给壁纸线程的请求（由下一帧的 poll 取走）
+    fn has_pending_requests(&self) -> bool {
+        match self.shared.lock() {
+            Ok(st) => {
+                st.load_requested.load(Ordering::Relaxed)
+                    || st.crop_dirty.load(Ordering::Relaxed)
+                    || st.display_dirty.load(Ordering::Relaxed)
+            }
+            Err(_) => false,
+        }
+    }
+
     /// 壁纸页：预览 + 画面适配 + 展示区域 + 当前视频
     fn page_wallpaper(&mut self, ui: &mut egui::Ui) {
-        let avail = ui.available_size_before_wrap();
-        let control_w = 228.0;
-        // 预留：右面板 + 分隔 + 两侧间隙
-        let preview_w = (avail.x - control_w - 28.0).max(200.0);
-        let preview_size = egui::vec2(preview_w, (avail.y - 6.0).max(160.0));
+        // 右侧控制面板：固定宽度；窗口矮时内容可滚动，不会被裁掉
+        egui::Panel::right("wall_controls")
+            .frame(egui::Frame::NONE)
+            .resizable(false)
+            .exact_size(CONTROL_W)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+                    let (crop, video_path, fit_mode) = {
+                        let st = self.shared.lock().unwrap();
+                        (st.cfg.crop, st.cfg.video_path.clone(), st.cfg.fit_mode.clone())
+                    };
 
-        ui.horizontal(|ui| {
-            // 左侧：预览（严格限定宽度）
-            ui.allocate_ui_with_layout(
-                preview_size,
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    draw_preview(ui, self, preview_size);
-                },
-            );
+                    ui.label(
+                        egui::RichText::new("画面适配")
+                            .size(13.0)
+                            .strong()
+                            .color(egui::Color32::from_rgb(180, 184, 200)),
+                    );
+                    ui.add_space(4.0);
+                    let btn_w = ui.available_width();
+                    for (mode, label, hint) in [
+                        ("fill", "裁剪铺满", "填满屏幕，可能裁掉边缘"),
+                        ("fit", "完整显示", "保持比例，上下留黑边"),
+                        ("stretch", "拉伸", "忽略比例，强行铺满"),
+                    ] {
+                        let selected = fit_mode == mode;
+                        if ui
+                            .add(
+                                egui::Button::new(label).min_size(egui::vec2(btn_w, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            let mut st = self.shared.lock().unwrap();
+                            st.cfg.fit_mode = mode.into();
+                            // fill 需要可拖选框：默认落成屏幕比例居中框；其他模式清空
+                            st.cfg.crop = Crop::default();
+                            st.display_dirty.store(true, Ordering::Relaxed);
+                            st.crop_dirty.store(true, Ordering::Relaxed);
+                        }
+                        if selected {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(hint).small())
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                        }
+                    }
 
-            ui.add_space(6.0);
-
-            // 右侧：控制面板（严格限定宽度，超出裁剪）
-            let ctrl_size = egui::vec2(control_w, (avail.y - 6.0).max(160.0));
-            ui.allocate_ui_with_layout(
-                ctrl_size,
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                ui.set_width(control_w);
-                ui.set_max_width(control_w);
-                ui.set_clip_rect(ui.max_rect());
-                let (crop, video_path, fit_mode) = {
-                    let st = self.shared.lock().unwrap();
-                    (st.cfg.crop, st.cfg.video_path.clone(), st.cfg.fit_mode.clone())
-                };
-
-                ui.label(
-                    egui::RichText::new("画面适配")
-                        .size(13.0)
-                        .strong()
-                        .color(egui::Color32::from_rgb(180, 184, 200)),
-                );
-                ui.add_space(4.0);
-                for (mode, label, hint) in [
-                    ("fill", "裁剪铺满", "填满屏幕，可能裁掉边缘"),
-                    ("fit", "完整显示", "保持比例，上下留黑边"),
-                    ("stretch", "拉伸", "忽略比例，强行铺满"),
-                ] {
-                    let selected = fit_mode == mode;
-                    if ui
-                        .add(
-                            egui::Button::new(label).min_size(egui::vec2(control_w - 20.0, 26.0)),
-                        )
-                        .clicked()
-                    {
+                    ui.add_space(12.0);
+                    ui.label(
+                        egui::RichText::new("展示区域")
+                            .size(13.0)
+                            .strong()
+                            .color(egui::Color32::from_rgb(180, 184, 200)),
+                    );
+                    ui.add_space(2.0);
+                    let c = crop;
+                    ui.monospace(format!("x {:.2}  y {:.2}", c.x, c.y));
+                    ui.monospace(format!("w {:.2}  h {:.2}", c.w, c.h));
+                    if ui.button("重置选区（全画面）").clicked() {
                         let mut st = self.shared.lock().unwrap();
-                        st.cfg.fit_mode = mode.into();
-                        // fill 需要可拖选框：默认落成屏幕比例居中框；其他模式清空
                         st.cfg.crop = Crop::default();
-                        st.display_dirty.store(true, Ordering::Relaxed);
                         st.crop_dirty.store(true, Ordering::Relaxed);
                     }
-                    if selected {
+                    if !c.is_full() {
                         ui.add(
-                            egui::Label::new(egui::RichText::new(hint).small())
+                            egui::Label::new(egui::RichText::new("拖动预览中的亮框调整显示区域").small())
                                 .wrap_mode(egui::TextWrapMode::Wrap),
                         );
                     }
-                }
 
-                ui.add_space(12.0);
-                ui.label(
-                    egui::RichText::new("展示区域")
-                        .size(13.0)
-                        .strong()
-                        .color(egui::Color32::from_rgb(180, 184, 200)),
-                );
-                ui.add_space(2.0);
-                let c = crop;
-                ui.monospace(format!("x {:.2}  y {:.2}", c.x, c.y));
-                ui.monospace(format!("w {:.2}  h {:.2}", c.w, c.h));
-                if ui.button("重置选区（全画面）").clicked() {
-                    let mut st = self.shared.lock().unwrap();
-                    st.cfg.crop = Crop::default();
-                    st.crop_dirty.store(true, Ordering::Relaxed);
-                }
-                if !c.is_full() {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new("拖动预览中的亮框调整显示区域").small())
+                    ui.add_space(12.0);
+                    ui.label(
+                        egui::RichText::new("当前视频")
+                            .size(13.0)
+                            .strong()
+                            .color(egui::Color32::from_rgb(180, 184, 200)),
+                    );
+                    ui.add_space(2.0);
+                    match &video_path {
+                        Some(p) => {
+                            let path = std::path::Path::new(p);
+                            let name = path
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| p.clone());
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&name)
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(235, 235, 240)),
+                                )
+                                .truncate()
+                                .wrap_mode(egui::TextWrapMode::Truncate),
+                            );
+                            // 目录部分：中灰（不用 weak，深色主题下太暗看不见）
+                            let dir = path
+                                .parent()
+                                .map(|d| d.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(dir)
+                                        .small()
+                                        .color(egui::Color32::from_rgb(140, 142, 150)),
+                                )
+                                .truncate()
+                                .wrap_mode(egui::TextWrapMode::Truncate),
+                            );
+                        }
+                        None => {
+                            ui.label(
+                                egui::RichText::new("未选择视频")
+                                    .color(egui::Color32::from_rgb(160, 162, 170)),
+                            );
+                        }
+                    }
+
+                    if let Some(e) = &self.error {
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(e).color(egui::Color32::from_rgb(255, 99, 99)),
+                            )
                             .wrap_mode(egui::TextWrapMode::Wrap),
-                    );
-                }
-
-                ui.add_space(12.0);
-                ui.label(
-                    egui::RichText::new("当前视频")
-                        .size(13.0)
-                        .strong()
-                        .color(egui::Color32::from_rgb(180, 184, 200)),
-                );
-                ui.add_space(2.0);
-                match &video_path {
-                    Some(p) => {
-                        let path = std::path::Path::new(p);
-                        let name = path
-                            .file_name()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_else(|| p.clone());
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&name)
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(235, 235, 240)),
-                            )
-                            .truncate()
-                            .wrap_mode(egui::TextWrapMode::Truncate),
-                        );
-                        // 目录部分：中灰（不用 weak，深色主题下太暗看不见）
-                        let dir = path
-                            .parent()
-                            .map(|d| d.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(dir)
-                                    .small()
-                                    .color(egui::Color32::from_rgb(140, 142, 150)),
-                            )
-                            .truncate()
-                            .wrap_mode(egui::TextWrapMode::Truncate),
                         );
                     }
-                    None => {
-                        ui.label(
-                            egui::RichText::new("未选择视频")
-                                .color(egui::Color32::from_rgb(160, 162, 170)),
-                        );
-                    }
-                }
+                });
+            });
 
-                if let Some(e) = &self.error {
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(e).color(egui::Color32::from_rgb(255, 99, 99)),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                    );
-                }
-                },
-            );
-        });
+        // 左侧预览：占满剩余宽度，与控制面板之间留一段间距
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin { right: PANEL_GAP, left: 0, top: 0, bottom: 0 }),
+            )
+            .show(ui, |ui| {
+                draw_preview(ui, self, ui.available_size());
+            });
     }
 
     /// 播放列表页：多视频管理 + 定时轮播
@@ -540,7 +612,6 @@ impl SettingsApp {
         let mut changed = false;
         let mut switch_to: Option<String> = None;
 
-        ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new("播放列表")
@@ -572,7 +643,7 @@ impl SettingsApp {
                 }
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(10.0);
 
         if playlist.is_empty() {
             ui.label(
@@ -580,121 +651,136 @@ impl SettingsApp {
                     .color(egui::Color32::from_rgb(150, 152, 160)),
             );
         } else {
-            // 列表区
-            egui::ScrollArea::vertical()
-                .max_height((ui.available_height() - 100.0).max(80.0))
+            // 底部：定时轮播设置（先于列表声明，从内容区底部划走一条）
+            egui::Panel::bottom("playlist_rotate")
+                .frame(egui::Frame::NONE)
+                .resizable(false)
+                .show_separator_line(false)
                 .show(ui, |ui| {
-                    let mut remove_idx: Option<usize> = None;
-                    let count = playlist.len();
-                    for idx in 0..count {
-                        let is_current =
-                            current_path.as_deref() == Some(playlist[idx].path.as_str());
-                        let missing = !playlist[idx].exists();
-
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                // 启用开关
-                                let mut en = playlist[idx].enabled;
-                                if ui.checkbox(&mut en, "").changed() {
-                                    playlist[idx].enabled = en;
-                                    changed = true;
-                                }
-
-                                // 文件名 + 状态
-                                ui.vertical(|ui| {
-                                    let name_color = if missing {
-                                        egui::Color32::from_rgb(120, 120, 130)
-                                    } else {
-                                        egui::Color32::from_rgb(230, 232, 238)
-                                    };
-                                    let mut name = egui::RichText::new(playlist[idx].name())
-                                        .color(name_color);
-                                    if is_current {
-                                        name = name.strong();
-                                    }
-                                    ui.label(name);
-
-                                    let mut tags: Vec<&str> = Vec::new();
-                                    if is_current {
-                                        tags.push("正在播放");
-                                    }
-                                    if missing {
-                                        tags.push("文件不存在");
-                                    }
-                                    if !playlist[idx].enabled {
-                                        tags.push("已停用");
-                                    }
-                                    if !tags.is_empty() {
-                                        let c = if missing {
-                                            egui::Color32::from_rgb(200, 120, 120)
-                                        } else if is_current {
-                                            egui::Color32::from_rgb(120, 200, 140)
-                                        } else {
-                                            egui::Color32::from_rgb(140, 142, 150)
-                                        };
-                                        ui.small(egui::RichText::new(tags.join(" · ")).color(c));
-                                    }
-                                });
-
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.button("移除").clicked() {
-                                            remove_idx = Some(idx);
-                                        }
-                                        if !is_current && !missing && ui.button("播放").clicked()
-                                        {
-                                            switch_to = Some(playlist[idx].path.clone());
-                                        }
-                                    },
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("定时轮播：每");
+                        let mut minutes = rotate_minutes as i32;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut minutes)
+                                    .range(0..=1440)
+                                    .speed(1.0)
+                                    .suffix(" 分钟"),
+                            )
+                            .changed()
+                        {
+                            rotate_minutes = minutes.max(0) as u64;
+                            changed = true;
+                        }
+                        if rotate_minutes == 0 {
+                            ui.label(
+                                egui::RichText::new("（0 = 关闭）")
+                                    .color(egui::Color32::from_rgb(150, 152, 160)),
+                            );
+                        } else {
+                            let n = playlist.iter().filter(|i| i.enabled && i.exists()).count();
+                            if n < 2 {
+                                ui.label(
+                                    egui::RichText::new("（需至少 2 个启用的视频）")
+                                        .color(egui::Color32::from_rgb(220, 180, 100)),
                                 );
-                            });
-                        });
-                        ui.add_space(2.0);
-                    }
-                    if let Some(i) = remove_idx {
-                        playlist.remove(i);
-                        changed = true;
-                    }
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(format!("（{n} 个视频循环）"))
+                                        .color(egui::Color32::from_rgb(120, 200, 140)),
+                                );
+                            }
+                        }
+                    });
                 });
 
-            // 轮播设置
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("定时轮播：每");
-                let mut minutes = rotate_minutes as i32;
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut minutes)
-                            .range(0..=1440)
-                            .speed(1.0)
-                            .suffix(" 分钟"),
-                    )
-                    .changed()
-                {
-                    rotate_minutes = minutes.max(0) as u64;
-                    changed = true;
-                }
-                if rotate_minutes == 0 {
-                    ui.label(
-                        egui::RichText::new("（0 = 关闭）")
-                            .color(egui::Color32::from_rgb(150, 152, 160)),
-                    );
-                } else {
-                    let n = playlist.iter().filter(|i| i.enabled && i.exists()).count();
-                    if n < 2 {
-                        ui.label(
-                            egui::RichText::new("（需至少 2 个启用的视频）")
-                                .color(egui::Color32::from_rgb(220, 180, 100)),
-                        );
-                    } else {
-                        ui.label(
-                            egui::RichText::new(format!("（{n} 个视频循环）"))
-                                .color(egui::Color32::from_rgb(120, 200, 140)),
-                        );
-                    }
-                }
-            });
+            // 中部：列表占满剩余高度，条目放不下时滚动
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            let mut remove_idx: Option<usize> = None;
+                            let count = playlist.len();
+                            for idx in 0..count {
+                                let is_current =
+                                    current_path.as_deref() == Some(playlist[idx].path.as_str());
+                                let missing = !playlist[idx].exists();
+
+                                let frame = group_frame(ui.visuals());
+                                frame.show(ui, |ui| {
+                                    ui.set_min_width(ui.max_rect().width());
+                                    ui.horizontal(|ui| {
+                                        // 启用开关
+                                        let mut en = playlist[idx].enabled;
+                                        if ui.checkbox(&mut en, "").changed() {
+                                            playlist[idx].enabled = en;
+                                            changed = true;
+                                        }
+
+                                        // 按钮先从右往左排，文件名用剩下的宽度：放不下时截断成省略号，不会压到按钮下面
+                                        let (buttons_layout, name_layout) = (
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                        );
+                                        ui.with_layout(buttons_layout, |ui| {
+                                            if ui.button("移除").clicked() {
+                                                remove_idx = Some(idx);
+                                            }
+                                            let can_play = !is_current && !missing;
+                                            if can_play && ui.button("播放").clicked() {
+                                                switch_to = Some(playlist[idx].path.clone());
+                                            }
+                                            ui.with_layout(name_layout, |ui| {
+                                                // 文件名 + 状态
+                                                ui.vertical(|ui| {
+                                                    let name_color = if missing {
+                                                        egui::Color32::from_rgb(120, 120, 130)
+                                                    } else {
+                                                        egui::Color32::from_rgb(230, 232, 238)
+                                                    };
+                                                    let mut name = egui::RichText::new(playlist[idx].name())
+                                                        .color(name_color);
+                                                    if is_current {
+                                                        name = name.strong();
+                                                    }
+                                                    ui.add(egui::Label::new(name).truncate());
+
+                                                    let mut tags: Vec<&str> = Vec::new();
+                                                    if is_current {
+                                                        tags.push("正在播放");
+                                                    }
+                                                    if missing {
+                                                        tags.push("文件不存在");
+                                                    }
+                                                    if !playlist[idx].enabled {
+                                                        tags.push("已停用");
+                                                    }
+                                                    if !tags.is_empty() {
+                                                        let c = if missing {
+                                                            egui::Color32::from_rgb(200, 120, 120)
+                                                        } else if is_current {
+                                                            egui::Color32::from_rgb(120, 200, 140)
+                                                        } else {
+                                                            egui::Color32::from_rgb(140, 142, 150)
+                                                        };
+                                                        ui.small(egui::RichText::new(tags.join(" · ")).color(c));
+                                                    }
+                                                });
+                                            });
+                                        });
+                                    });
+                                });
+                                ui.add_space(8.0);
+                            }
+                            if let Some(i) = remove_idx {
+                                playlist.remove(i);
+                                changed = true;
+                            }
+                        });
+                });
         }
 
         // 写回
@@ -714,7 +800,7 @@ impl SettingsApp {
             if let Some(p) = switch_to {
                 self.preview_tex = None;
                 self.preview_tex_version = u64::MAX;
-                self.retry.set(0);
+                self.retry_at.set(None);
                 self.preview_load(&p);
             }
         }
@@ -722,71 +808,75 @@ impl SettingsApp {
 
     /// 美化页：系统集成 + 外观增强
     fn page_beautify(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("系统设置")
-                    .size(16.0)
-                    .strong()
-                    .color(egui::Color32::from_rgb(235, 237, 245)),
-            );
-        });
-        ui.add_space(10.0);
+        // 窗口矮时整页可滚动
+        egui::ScrollArea::vertical()
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("系统设置")
+                        .size(16.0)
+                        .strong()
+                        .color(egui::Color32::from_rgb(235, 237, 245)),
+                );
+                ui.add_space(12.0);
 
-        // ---- 开机自启 ----
-        ui.group(|ui| {
-            ui.set_min_width(ui.available_width() - 20.0);
-            let mut enabled = crate::autostart::is_enabled();
-            if ui
-                .checkbox(&mut enabled, "开机自动启动壁纸")
-                .changed()
-            {
-                let r = if enabled {
-                    crate::autostart::enable()
-                } else {
-                    crate::autostart::disable()
-                };
-                match r {
-                    Ok(()) => {
-                        let mut st = self.shared.lock().unwrap();
-                        st.cfg.autostart = enabled;
-                        let cfg = st.cfg.clone();
-                        drop(st);
-                        let _ = cfg.save();
+                // ---- 开机自启 ----
+                let frame = group_frame(ui.visuals());
+                frame.show(ui, |ui| {
+                    ui.set_min_width(ui.max_rect().width());
+                    let mut enabled = crate::autostart::is_enabled();
+                    if ui
+                        .checkbox(&mut enabled, "开机自动启动壁纸")
+                        .changed()
+                    {
+                        let r = if enabled {
+                            crate::autostart::enable()
+                        } else {
+                            crate::autostart::disable()
+                        };
+                        match r {
+                            Ok(()) => {
+                                let mut st = self.shared.lock().unwrap();
+                                st.cfg.autostart = enabled;
+                                let cfg = st.cfg.clone();
+                                drop(st);
+                                let _ = cfg.save();
+                            }
+                            Err(e) => {
+                                self.error = Some(format!("设置开机自启失败: {e}"));
+                            }
+                        }
                     }
-                    Err(e) => {
-                        self.error = Some(format!("设置开机自启失败: {e}"));
-                    }
-                }
-            }
-            ui.add_space(2.0);
-            ui.label(
-                egui::RichText::new("启动后自动恢复上次的壁纸视频，无需手动打开")
-                    .size(11.5)
-                    .color(egui::Color32::from_rgb(120, 124, 140)),
-            );
-        });
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("启动后自动恢复上次的壁纸视频，无需手动打开")
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(120, 124, 140)),
+                    );
+                });
 
-        ui.add_space(12.0);
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new("调整 Windows 外观相关的增强功能。")
-                .color(egui::Color32::from_rgb(160, 162, 170)),
-        );
-        ui.group(|ui| {
-            ui.set_min_width(ui.available_width() - 20.0);
-            ui.label(
-                egui::RichText::new("功能开发中")
-                    .size(14.0)
-                    .color(egui::Color32::from_rgb(120, 124, 140)),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("透明/模糊任务栏、桌面组件（时钟/天气）、桌面收纳")
-                    .size(11.5)
-                    .color(egui::Color32::from_rgb(100, 104, 120)),
-            );
-        });
+                ui.add_space(16.0);
+                ui.label(
+                    egui::RichText::new("调整 Windows 外观相关的增强功能。")
+                        .color(egui::Color32::from_rgb(160, 162, 170)),
+                );
+                ui.add_space(8.0);
+                let frame = group_frame(ui.visuals());
+                frame.show(ui, |ui| {
+                    ui.set_min_width(ui.max_rect().width());
+                    ui.label(
+                        egui::RichText::new("功能开发中")
+                            .size(14.0)
+                            .color(egui::Color32::from_rgb(120, 124, 140)),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("透明/模糊任务栏、桌面组件（时钟/天气）、桌面收纳")
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(100, 104, 120)),
+                    );
+                });
+            });
     }
 }
 
@@ -827,9 +917,10 @@ fn draw_preview(ui: &mut egui::Ui, app: &mut SettingsApp, size: egui::Vec2) {
             let p1 = ui.painter().with_clip_rect(top_rect);
             p1.rect_filled(top_rect, 6.0, egui::Color32::from_rgb(14, 14, 18));
 
+            // 标题行下方是画面区，四周留白
             let content = egui::Rect::from_min_max(
-                top_rect.min + egui::vec2(6.0, 22.0),
-                top_rect.max - egui::vec2(6.0, 6.0),
+                top_rect.min + egui::vec2(10.0, 28.0),
+                top_rect.max - egui::vec2(10.0, 10.0),
             );
             let (scr_w, scr_h) = fit_ratio(screen_ratio, content.width(), content.height());
             let screen_rect =
@@ -929,9 +1020,10 @@ fn draw_preview(ui: &mut egui::Ui, app: &mut SettingsApp, size: egui::Vec2) {
         let tex_size = tex.size_vec2();
         let tex_ratio = tex_size.x / tex_size.y;
 
+        // 画面四周留白，底部给提示文字留一行
         let img_area = egui::Rect::from_min_max(
-            bot_rect.min + egui::vec2(4.0, 4.0),
-            bot_rect.max - egui::vec2(4.0, 18.0),
+            bot_rect.min + egui::vec2(8.0, 8.0),
+            bot_rect.max - egui::vec2(8.0, 26.0),
         );
         let (fw, fh) = fit_ratio(tex_ratio, img_area.width(), img_area.height());
         let frame_rect = egui::Rect::from_center_size(img_area.center(), egui::vec2(fw, fh));
@@ -1050,7 +1142,8 @@ fn draw_preview(ui: &mut egui::Ui, app: &mut SettingsApp, size: egui::Vec2) {
             }
 
             let sel_now = screen_from_crop(frame_rect, app.shared.lock().unwrap().cfg.crop);
-            let pc = ui.painter().with_clip_rect(frame_rect);
+            // 把手和虚线压在画面边缘上：裁剪范围向外放宽一圈，否则会被切成半个
+            let pc = ui.painter().with_clip_rect(frame_rect.expand(HANDLE + 2.0));
             for r in mask_rects(frame_rect, sel_now) {
                 pc.rect_filled(r, 0.0, egui::Color32::from_black_alpha(115));
             }
@@ -1061,17 +1154,17 @@ fn draw_preview(ui: &mut egui::Ui, app: &mut SettingsApp, size: egui::Vec2) {
             }
 
             p2.text(
-                bot_rect.left_bottom() + egui::vec2(8.0, -4.0),
+                bot_rect.left_bottom() + egui::vec2(10.0, -8.0),
                 egui::Align2::LEFT_BOTTOM,
                 "拖动框内平移 · 拖四角缩放",
                 egui::FontId::proportional(10.5),
                 egui::Color32::from_gray(150),
             );
         } else {
-            let pc = ui.painter().with_clip_rect(frame_rect);
+            let pc = ui.painter().with_clip_rect(frame_rect.expand(HANDLE + 2.0));
             draw_dashed_rect(&pc, frame_rect, egui::Color32::from_gray(110));
             p2.text(
-                bot_rect.left_bottom() + egui::vec2(8.0, -4.0),
+                bot_rect.left_bottom() + egui::vec2(10.0, -8.0),
                 egui::Align2::LEFT_BOTTOM,
                 match fit_mode.as_str() {
                     "fit" => "完整显示：整个画面都在屏幕内",
@@ -1179,58 +1272,89 @@ fn init_visuals(ctx: &egui::Context) {
     ONCE.call_once(|| crate::visuals::apply_visuals(ctx));
 }
 
-/// 用 Win32 API 隐藏主窗口（关闭按钮 → 托盘）
+/// 设置窗口标题（main.rs 创建窗口时用的是同一个常量）
+pub const SETTINGS_TITLE: &str = "Mural 设置";
+
+/// 设置窗口的 HWND（第一次查到后缓存；窗口整个生命周期内不变）
+static SETTINGS_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// 设置窗口的 HWND
+///
+/// 壁纸宿主窗口挂在 WorkerW 下面，是子窗口，EnumWindows 枚举不到，不会混淆。
+fn settings_hwnd() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    let cached = SETTINGS_HWND.load(Ordering::Relaxed);
+    if cached != 0 {
+        return Some(HWND(cached as *mut _));
+    }
+    let mut found: Option<HWND> = None;
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::EnumWindows(
+            Some(enum_settings_window),
+            LPARAM(&mut found as *mut _ as isize),
+        );
+    }
+    if let Some(h) = found {
+        SETTINGS_HWND.store(h.0 as isize, Ordering::Relaxed);
+    }
+    found
+}
+
+/// 设置窗口当前是否真的显示着（被我们隐藏到托盘后为 false）
+fn settings_window_visible() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    match settings_hwnd() {
+        Some(h) => unsafe { IsWindowVisible(h).as_bool() },
+        // 还没找到窗口（刚启动）：按可见处理，交给 eframe 自己判断
+        None => true,
+    }
+}
+
+/// 隐藏设置窗口（关闭按钮 → 托盘）。
+///
+/// 只动设置窗口本身，不碰进程里的其他窗口（winit / 托盘内部的消息窗口需要保持原状）。
 fn hide_main_window() {
     use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
-    let mut hwnds: Vec<windows::Win32::Foundation::HWND> = Vec::new();
-    unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::EnumWindows(
-            Some(enum_own_window),
-            windows::Win32::Foundation::LPARAM(&mut hwnds as *mut _ as isize),
-        );
-        for hwnd in hwnds {
-            let _ = ShowWindow(hwnd, SW_HIDE);
+    if let Some(h) = settings_hwnd() {
+        unsafe {
+            let _ = ShowWindow(h, SW_HIDE);
         }
     }
 }
 
-/// 用 Win32 API 恢复主窗口（从最小化/隐藏状态）
+/// 恢复设置窗口（从隐藏 / 最小化状态显示并置前）
 fn restore_main_window() {
     use windows::Win32::UI::WindowsAndMessaging::{
-        IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNORMAL,
+        IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
-    unsafe {
-        // 找本进程的主窗口
-        let pid = std::process::id();
-        let mut hwnds: Vec<windows::Win32::Foundation::HWND> = Vec::new();
-        let _ = windows::Win32::UI::WindowsAndMessaging::EnumWindows(
-            Some(enum_own_window),
-            windows::Win32::Foundation::LPARAM(&mut hwnds as *mut _ as isize),
-        );
-        let _ = pid;
-        for hwnd in hwnds {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+    if let Some(h) = settings_hwnd() {
+        unsafe {
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
             } else {
-                // 隐藏的窗口用 SW_SHOWNORMAL 显示并激活
-                let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+                // SW_SHOW：按当前大小/位置显示并激活（不会把最大化的窗口还原成普通大小）
+                let _ = ShowWindow(h, SW_SHOW);
             }
-            let _ = SetForegroundWindow(hwnd);
+            let _ = SetForegroundWindow(h);
         }
     }
 }
 
-/// 枚举回调：收集属于本进程的可见窗口
-unsafe extern "system" fn enum_own_window(
+/// 枚举回调：按标题找到本进程的设置窗口（不管当前是否可见）
+unsafe extern "system" fn enum_settings_window(
     hwnd: windows::Win32::Foundation::HWND,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::BOOL {
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindowVisible};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, GetWindowTextW};
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid == std::process::id() && IsWindowVisible(hwnd).as_bool() {
-        let vec = &mut *(lparam.0 as *mut Vec<windows::Win32::Foundation::HWND>);
-        vec.push(hwnd);
+    if pid == std::process::id() {
+        let mut buf = [0u16; 32];
+        let n = GetWindowTextW(hwnd, &mut buf) as usize;
+        if String::from_utf16_lossy(&buf[..n]) == SETTINGS_TITLE {
+            *(lparam.0 as *mut Option<windows::Win32::Foundation::HWND>) = Some(hwnd);
+            return windows::Win32::Foundation::BOOL(0);
+        }
     }
     windows::Win32::Foundation::BOOL(1)
 }
