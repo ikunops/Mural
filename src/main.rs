@@ -6,6 +6,10 @@
 //!               App::update 每帧顺带轮询托盘事件与 UI 请求
 //!   节能    —— 独立轮询线程（全屏/电池 → SHOULD_PAUSE 原子量）
 
+// 发布构建为 GUI 子系统：双击或开机自启都不再附带控制台窗口；
+// 调试构建保留控制台，方便 cargo run 直接看日志
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod autostart;
 mod config;
 mod mpv_gl;
